@@ -35,13 +35,11 @@ class WebRTCService {
   /// Get the streaming display source ID (null if not capturing).
   String? get streamingSourceId => _streamingSourceId;
 
-  // Configuration
-  static const _iceServers = [
-    {'urls': 'stun:stun.l.google.com:19302'},
-  ];
-
+  // Local-only mode: no STUN/TURN servers.
+  // WebRTC will only discover local network (host) ICE candidates,
+  // forcing both devices to be on the same LAN or VPN to connect.
   static const _configuration = {
-    'iceServers': _iceServers,
+    'iceServers': <Map<String, dynamic>>[],
     'sdpSemantics': 'unified-plan',
   };
 
@@ -54,6 +52,30 @@ class WebRTCService {
 
   RTCPeerConnectionState get connectionState => _connectionState;
   bool get isConnected => _connectionState == RTCPeerConnectionState.RTCPeerConnectionStateConnected;
+
+  /// Check if an ICE candidate uses a private/local IP only.
+  static bool _isLocalCandidate(String candidate) {
+    if (!candidate.contains('typ host')) return false;
+    final parts = candidate.split(' ');
+    if (parts.length < 5) return false;
+    final ip = parts[4];
+    return _isPrivateIP(ip);
+  }
+
+  static bool _isPrivateIP(String ip) {
+    if (ip.startsWith('10.')) return true;
+    if (ip.startsWith('192.168.')) return true;
+    if (ip.startsWith('172.')) {
+      final second = int.tryParse(ip.split('.')[1]) ?? 0;
+      if (second >= 16 && second <= 31) return true;
+    }
+    if (ip.startsWith('169.254.')) return true;
+    if (ip.startsWith('127.')) return true;
+    if (ip.toLowerCase().startsWith('fe80:')) return true;
+    if (ip.toLowerCase().startsWith('fd') || ip.toLowerCase().startsWith('fc')) return true;
+    if (ip == '::1') return true;
+    return false;
+  }
 
   /// Create peer connection and set up event handlers
   /// Set createDataChannel to false to defer data channel creation (for correct SDP ordering)
@@ -69,6 +91,12 @@ class WebRTCService {
 
       // Set up event handlers
       _peerConnection!.onIceCandidate = (candidate) {
+        // Local-only: drop any non-private ICE candidate
+        final c = candidate.candidate ?? '';
+        if (!_isLocalCandidate(c)) {
+          hlog('Filtered non-local ICE candidate: $c', source: 'WebRTC');
+          return;
+        }
         delegate?.onWebRTCLocalICECandidate(candidate);
       };
 
@@ -318,6 +346,12 @@ class WebRTCService {
   Future<void> addIceCandidate(String candidate, String? sdpMid, int sdpMLineIndex) async {
     if (_peerConnection == null) {
       hlog('No peer connection for adding ICE candidate', source: 'WebRTC');
+      return;
+    }
+
+    // Local-only: reject remote candidates that aren't private IPs
+    if (!_isLocalCandidate(candidate)) {
+      hlog('Rejected non-local remote ICE candidate: $candidate', source: 'WebRTC');
       return;
     }
 
